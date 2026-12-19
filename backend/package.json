@@ -1,0 +1,16 @@
+{
+  "name": "pr-review-bot-backend",
+  "version": "1.0.0",
+  "description": "Backend for AI-powered PR Review Bot",
+  "scripts": {
+    "start": "node src/server.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "private": true,
+  "dependencies": {
+    "express": "^5.3.0"
+  }
+}
