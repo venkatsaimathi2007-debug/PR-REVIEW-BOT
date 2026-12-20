@@ -3,8 +3,8 @@
   "version": "1.0.0",
   "description": "Backend for AI-powered PR Review Bot",
   "scripts": {
-    "start": "node src/server.js"
-  },
+  "start": "node --env-file-if-exists=.env src/server.js"
+},
   "keywords": [],
   "author": "",
   "license": "ISC",
