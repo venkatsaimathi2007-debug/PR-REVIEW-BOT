@@ -1,4 +1,5 @@
-export const handleGithubWebhook = (req, res) => {
+import { getPullRequestFiles } from "../services/github.service.js";
+export const handleGithubWebhook = async (req, res) => {
     const event = req.get("X-GitHub-Event");
     const delivery = req.get("X-GitHub-Delivery");
 
@@ -25,6 +26,40 @@ export const handleGithubWebhook = (req, res) => {
         return res.sendStatus(400);
     }
 
-    console.info("GitHub webhook", { event, delivery, action, number, fullName });
+    console.info("GitHub webhook", {
+    event,
+    delivery,
+    action,
+    number,
+    fullName
+});
+
+const allowedActions = ["opened", "reopened", "synchronize"];
+
+if (!allowedActions.includes(action)) {
+    return res.sendStatus(204);
+}
+
+try {
+    const [owner, repo] = fullName.split("/");
+
+    const files = await getPullRequestFiles(owner, repo, number);
+
+    console.log("Changed files:");
+
+    for (const file of files) {
+        console.log({
+            filename: file.filename,
+            status: file.status,
+            additions: file.additions,
+            deletions: file.deletions
+        });
+    }
+
     return res.sendStatus(200);
+
+} catch (error) {
+    console.error("Failed to fetch PR files:", error.message);
+    return res.sendStatus(502);
+}
 };
