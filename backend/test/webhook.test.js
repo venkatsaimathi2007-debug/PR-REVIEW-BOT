@@ -4,7 +4,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import app from "../src/app.js";
 
-const filesUrl = "https://api.github.com/repos/example/demo/pulls/42/files";
+const filesUrl = "https://api.github.com/repos/example/demo/pulls/42/files?per_page=100&page=1";
 const files = [{
     filename: "backend/sample.js",
     status: "added",
@@ -31,15 +31,20 @@ const files = [{
 test("GitHub webhook and health endpoint", async (t) => {
     const secret = randomBytes(32).toString("hex");
     const server = app.listen(0, "127.0.0.1");
+    const { GITHUB_WEBHOOK_SECRET, GITHUB_TOKEN } = process.env;
     t.after(() => {
-        delete process.env.GITHUB_WEBHOOK_SECRET;
+        if (GITHUB_WEBHOOK_SECRET === undefined) delete process.env.GITHUB_WEBHOOK_SECRET;
+        else process.env.GITHUB_WEBHOOK_SECRET = GITHUB_WEBHOOK_SECRET;
+        if (GITHUB_TOKEN !== undefined) process.env.GITHUB_TOKEN = GITHUB_TOKEN;
         server.close();
     });
+    delete process.env.GITHUB_TOKEN;
     await once(server, "listening");
     const base = "http://127.0.0.1:" + server.address().port;
     const realFetch = globalThis.fetch;
     const requests = [];
     let githubStatus = 200;
+    let githubFiles = files;
     t.mock.method(globalThis, "fetch", async (input, options) => {
         const url = new URL(input instanceof Request ? input.url : input);
         if (url.origin === base) {
@@ -53,7 +58,7 @@ test("GitHub webhook and health endpoint", async (t) => {
             const message = githubStatus === 404 ? "Not Found" : "Internal Server Error";
             return Response.json({ message }, { status: githubStatus });
         }
-        return Response.json(files);
+        return Response.json(githubFiles);
     });
     const sign = body => "sha256=" + createHmac("sha256", secret).update(body).digest("hex");
 
@@ -121,4 +126,46 @@ test("GitHub webhook and health endpoint", async (t) => {
             assert.equal(status, expected);
         });
     }
+
+    await t.test("processes only JavaScript files with added lines and logs new-file positions", async t => {
+        requests.length = 0;
+        githubStatus = 200;
+        const added = {
+            filename: "src/start.js", status: "added", additions: 1, deletions: 0,
+            patch: "@@ -0,0 +1 @@\n+start();"
+        };
+        githubFiles = [
+            { ...added, filename: "src/start.ts" },
+            added,
+            { filename: "missing.js", status: "modified" },
+            { filename: "old.js", status: "removed", patch: "@@ -1 +0,0 @@\n-old();" },
+            { filename: "cleanup.js", status: "modified", patch: "@@ -5 +4,0 @@\n-debug();" },
+            {
+                filename: "src/run.js", status: "modified", additions: 2, deletions: 1,
+                patch: "@@ -12,3 +12,4 @@\n function run() {\n-    old();\n+    prepare();\n+    start();\n }"
+            }
+        ];
+        const log = t.mock.method(console, "log", () => {});
+        assert.equal(await post(body, "pull_request"), 200);
+        assert.deepEqual(requests, [filesUrl]);
+
+        // The request logger emits a single string. Keep the controller counts and records.
+        const output = log.mock.calls.map(call => call.arguments)
+            .filter(args => args.length > 1 || typeof args[0] === "object");
+        assert.deepEqual(output, [
+            ["Total changed files:", 6],
+            ["Reviewable JavaScript files:", 3],
+            [{
+                filename: "src/start.js", status: "added", additions: 1, deletions: 0,
+                addedLines: [{ lineNumber: 1, code: "start();" }]
+            }],
+            [{
+                filename: "src/run.js", status: "modified", additions: 2, deletions: 1,
+                addedLines: [
+                    { lineNumber: 13, code: "    prepare();" },
+                    { lineNumber: 14, code: "    start();" }
+                ]
+            }]
+        ]);
+    });
 });
