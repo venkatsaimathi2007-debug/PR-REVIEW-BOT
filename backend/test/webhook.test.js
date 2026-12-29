@@ -5,7 +5,12 @@ import { once } from "node:events";
 import app from "../src/app.js";
 
 const filesUrl = "https://api.github.com/repos/example/demo/pulls/42/files?per_page=100&page=1";
+const sha = "a".repeat(40);
+const blob = "b".repeat(40);
+const prUrl = filesUrl.split("/files?")[0];
+const sourceUrl = path => "https://api.github.com/repos/example/demo/contents/" + path + "?ref=" + sha;
 const files = [{
+    sha: blob,
     filename: "backend/sample.js",
     status: "added",
     additions: 14,
@@ -30,6 +35,9 @@ const files = [{
 
 test("GitHub webhook and health endpoint", async (t) => {
     const secret = randomBytes(32).toString("hex");
+    // Allow slow CI machines to load ESLint while other test files run.
+    const timeout = AbortSignal.timeout;
+    t.mock.method(AbortSignal, "timeout", ms => timeout(ms === 8000 ? 60000 : ms));
     const server = app.listen(0, "127.0.0.1");
     const { GITHUB_WEBHOOK_SECRET, GITHUB_TOKEN } = process.env;
     t.after(() => {
@@ -45,6 +53,12 @@ test("GitHub webhook and health endpoint", async (t) => {
     const requests = [];
     let githubStatus = 200;
     let githubFiles = files;
+    const sources = {
+        "backend/sample.js": files[0].patch.split("\n").slice(1).map(line => line.slice(1)).join("\n"),
+        "src/start.js": "console.log(1);",
+        "src/run.js": "\n".repeat(10) + "function run() {\n    console.log(2);\n    run();\n    debugger;\n}"
+    };
+    let stale = false;
     t.mock.method(globalThis, "fetch", async (input, options) => {
         const url = new URL(input instanceof Request ? input.url : input);
         if (url.origin === base) {
@@ -52,13 +66,26 @@ test("GitHub webhook and health endpoint", async (t) => {
         }
 
         requests.push(url.href);
-        if (url.href !== filesUrl) throw new Error("Unexpected external request");
+
         if (githubStatus === "offline") throw new TypeError("fetch failed");
         if (githubStatus !== 200) {
             const message = githubStatus === 404 ? "Not Found" : "Internal Server Error";
             return Response.json({ message }, { status: githubStatus });
         }
-        return Response.json(githubFiles);
+        if (url.href === prUrl) {
+            return Response.json({
+                head: { sha: stale && requests.length > 1 ? blob : sha },
+                base: { sha: "c".repeat(40) }, changed_files: githubFiles.length
+            });
+        }
+        if (url.href === filesUrl) return Response.json(githubFiles);
+        for (const [path, source] of Object.entries(sources)) {
+            if (url.href === sourceUrl(path)) return Response.json({
+                type: "file", sha: blob, encoding: "base64", size: Buffer.byteLength(source),
+                content: Buffer.from(source).toString("base64")
+            });
+        }
+        throw new Error("Unexpected external request");
     });
     const sign = body => "sha256=" + createHmac("sha256", secret).update(body).digest("hex");
 
@@ -76,7 +103,7 @@ test("GitHub webhook and health endpoint", async (t) => {
     await t.test("unconfigured secret", async () => assert.equal(await post("{}"), 503));
     process.env.GITHUB_WEBHOOK_SECRET = secret;
 
-    const pr = { action: "opened", number: 42, repository: { full_name: "example/demo" } };
+    const pr = { pull_request: { head: { sha } }, action: "opened", number: 42, repository: { full_name: "example/demo" } };
     const body = JSON.stringify(pr, null, 2);
     for (const [name, status, ...args] of [
         ["ping", 200, "{}"],
@@ -89,6 +116,7 @@ test("GitHub webhook and health endpoint", async (t) => {
         ["signed malformed JSON", 400, "{"],
         ["missing event", 400, "{}", null],
         ["missing delivery", 400, "{}", "ping", undefined, null],
+        ["missing head SHA", 400, JSON.stringify({ ...pr, pull_request: {} }), "pull_request"],
         ["missing action", 400, JSON.stringify({ ...pr, action: undefined }), "pull_request"],
         ["invalid number", 400, JSON.stringify({ ...pr, number: 0 }), "pull_request"],
         ["missing repository", 400, JSON.stringify({ ...pr, repository: null }), "pull_request"],
@@ -122,50 +150,62 @@ test("GitHub webhook and health endpoint", async (t) => {
             githubStatus = upstream;
             const payload = JSON.stringify({ ...pr, action }, null, 2);
             const status = await post(payload, "pull_request");
-            assert.deepEqual(requests, upstream === null ? [] : [filesUrl]);
+            assert.deepEqual(requests, upstream === null ? [] :
+                upstream === 200 ? [prUrl, filesUrl, sourceUrl("backend/sample.js"), prUrl] : [prUrl]);
             assert.equal(status, expected);
         });
     }
 
-    await t.test("processes only JavaScript files with added lines and logs new-file positions", async t => {
+    await t.test("reports findings only for added JavaScript lines at new-file positions", async t => {
         requests.length = 0;
+        t.after(() => { githubFiles = files; });
         githubStatus = 200;
         const added = {
-            filename: "src/start.js", status: "added", additions: 1, deletions: 0,
-            patch: "@@ -0,0 +1 @@\n+start();"
+            sha: blob, filename: "src/start.js", status: "added", additions: 1, deletions: 0,
+            patch: "@@ -0,0 +1 @@\n+console.log(1);"
         };
         githubFiles = [
             { ...added, filename: "src/start.ts" },
             added,
             { filename: "missing.js", status: "modified" },
-            { filename: "old.js", status: "removed", patch: "@@ -1 +0,0 @@\n-old();" },
-            { filename: "cleanup.js", status: "modified", patch: "@@ -5 +4,0 @@\n-debug();" },
+            { filename: "old.js", status: "removed", patch: "@@ -1 +0,0 @@\n-debugger;" },
+            { filename: "cleanup.js", additions: 0, status: "modified", patch: "@@ -5 +4,0 @@\n-console.log('cleanup');" },
             {
-                filename: "src/run.js", status: "modified", additions: 2, deletions: 1,
-                patch: "@@ -12,3 +12,4 @@\n function run() {\n-    old();\n+    prepare();\n+    start();\n }"
+                sha: blob, filename: "src/run.js", status: "modified", additions: 2, deletions: 1,
+                patch: [
+                    "@@ -12,3 +12,4 @@",
+                    "     console.log(2);",
+                    "-    debugger;",
+                    "+    run();",
+                    "+    debugger;",
+                    " }"
+                ].join("\n")
             }
         ];
-        const log = t.mock.method(console, "log", () => {});
+        const info = t.mock.method(console, "info", () => {});
+        const dir = t.mock.method(console, "dir", () => {});
+        const expected = [prUrl, filesUrl, sourceUrl("src/start.js"), sourceUrl("src/run.js"), prUrl];
+        assert.equal(await post(body, "pull_request"), 502);
+        assert.deepEqual(requests, expected);
+        assert.deepEqual(info.mock.calls.at(-1).arguments, ["PR review", {
+            changed: 6, reviewable: 3, reviewed: 2, skipped: 3, failed: 1,
+            failures: { missing: 1, source: 0, analysis: 0, mapping: 0, limit: 0 }, findings: 2
+        }]);
+        requests.length = 0;
+        githubFiles = githubFiles.filter(file => file.filename !== "missing.js");
         assert.equal(await post(body, "pull_request"), 200);
-        assert.deepEqual(requests, [filesUrl]);
+        assert.deepEqual(requests, expected);
+        assert.equal(info.mock.calls.at(-1).arguments[1].findings, 2);
+        assert.equal(dir.mock.calls.length, 0);
+    });
 
-        // The request logger emits a single string. Keep the controller counts and records.
-        const output = log.mock.calls.map(call => call.arguments)
-            .filter(args => args.length > 1 || typeof args[0] === "object");
-        assert.deepEqual(output, [
-            ["Total changed files:", 6],
-            ["Reviewable JavaScript files:", 3],
-            [{
-                filename: "src/start.js", status: "added", additions: 1, deletions: 0,
-                addedLines: [{ lineNumber: 1, code: "start();" }]
-            }],
-            [{
-                filename: "src/run.js", status: "modified", additions: 2, deletions: 1,
-                addedLines: [
-                    { lineNumber: 13, code: "    prepare();" },
-                    { lineNumber: 14, code: "    start();" }
-                ]
-            }]
-        ]);
+    await t.test("head changes discard results before logging", async t => {
+        requests.length = 0;
+        stale = true;
+        t.after(() => { stale = false; });
+        const info = t.mock.method(console, "info", () => {});
+        assert.equal(await post(body, "pull_request"), 502);
+        assert.deepEqual(requests, [prUrl, filesUrl, sourceUrl("backend/sample.js"), prUrl]);
+        assert.ok(!info.mock.calls.some(call => call.arguments[0] === "PR review"));
     });
 });
