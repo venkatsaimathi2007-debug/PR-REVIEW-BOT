@@ -12,3 +12,4 @@ function calculateAverage(numbers) {
 
 calculateAverage([]);
 console.log("Testing automatic PR file retrieval");
+console.log("Day 5 live verification");
