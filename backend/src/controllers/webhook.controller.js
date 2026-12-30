@@ -1,5 +1,12 @@
 import { reviewPullRequest } from "../review/pull-request.review.js";
 import { isSha } from "../services/github.service.js";
+import { persistReview } from "../services/review.persistence.js";
+
+function validRepositoryId(id) {
+    if (typeof id === "number") return Number.isSafeInteger(id) && id > 0;
+    return typeof id === "string" && /^[1-9]\d{0,19}$/.test(id) &&
+        BigInt(id) <= 18446744073709551615n;
+}
 
 export const handleGithubWebhook = async (req, res) => {
     const event = req.get("X-GitHub-Event");
@@ -55,14 +62,33 @@ export const handleGithubWebhook = async (req, res) => {
     }
 
     const sha = req.body.pull_request?.head?.sha;
-    if (!isSha(sha)) return res.sendStatus(400);
+    if (!isSha(sha) || !validRepositoryId(repository.id) || number > 4294967295) {
+        return res.sendStatus(400);
+    }
+
+    let result;
+    let status;
+    try {
+        result = await reviewPullRequest(fullName, number, sha);
+        status = "completed";
+        if (result.summary.failed) status = result.summary.reviewed ? "partial" : "failed";
+    } catch (error) {
+        console.error("PR review aborted", { delivery, number });
+        const baseSha = error.revision?.baseSha ?? req.body.pull_request?.base?.sha;
+        if (!isSha(baseSha)) return res.sendStatus(502);
+        result = { baseSha, findings: [], summary: { changed: error.revision?.changed ?? 0 } };
+        status = "failed";
+    }
 
     try {
-        const { summary } = await reviewPullRequest(fullName, number, sha);
-        console.info("PR review", summary);
-        return res.sendStatus(summary.failed ? 502 : 200);
+        await persistReview({
+            repositoryId: String(repository.id), fullName, number, headSha: sha,
+            delivery, status, ...result
+        });
     } catch {
-        console.error("PR review aborted", { delivery, number });
-        return res.sendStatus(502);
+        console.error("Review persistence failed", { delivery, number });
+        return res.sendStatus(503);
     }
+    if (result.summary.failures) console.info("PR review", result.summary);
+    return res.sendStatus(status === "completed" ? 200 : 502);
 };

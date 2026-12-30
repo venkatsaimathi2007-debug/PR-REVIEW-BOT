@@ -28,6 +28,17 @@ async function processRevision(repository, number, sha) {
     const pr = await getPullRequest(repository, number, signal);
     const base = pr.base?.sha;
     verifyRevision(pr, sha, base, pr.changed_files);
+    try {
+        return await analyzeRevision(repository, number, sha, base, pr, signal);
+    } catch (cause) {
+        // Keep only the initially verified revision when analysis cannot be trusted.
+        const error = new Error("Stale or incomplete PR", { cause });
+        error.revision = { baseSha: base, changed: pr.changed_files };
+        throw error;
+    }
+}
+
+async function analyzeRevision(repository, number, sha, base, pr, signal) {
     const files = await getPullRequestFiles(...repository.split("/"), number, signal);
     if (new Set(files.map(file => file.filename)).size !== files.length) throw new Error("Duplicate files");
     verifyRevision(pr, sha, base, files.length);
@@ -79,5 +90,5 @@ async function processRevision(repository, number, sha) {
         changed: files.length, reviewable: candidates.length, reviewed,
         skipped: files.length - reviewed - failed, failed, failures, findings: findings.length
     };
-    return { summary, findings };
+    return { baseSha: base, summary, findings };
 }

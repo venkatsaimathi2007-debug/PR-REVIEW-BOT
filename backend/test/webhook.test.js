@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { createHmac, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import app from "../src/app.js";
+import mysql from "mysql2/promise";
+import { closePool } from "../src/database/pool.js";
 
 const filesUrl = "https://api.github.com/repos/example/demo/pulls/42/files?per_page=100&page=1";
 const sha = "a".repeat(40);
@@ -34,6 +36,25 @@ const files = [{
 }];
 
 test("GitHub webhook and health endpoint", async (t) => {
+    Object.assign(process.env, {
+        DB_HOST: "mock", DB_PORT: "3306", DB_USER: "test", DB_PASSWORD: "test",
+        DB_NAME: "test", DB_CONNECTION_LIMIT: "2"
+    });
+    const reviews = [];
+    const connection = {
+        beginTransaction: async () => {},
+        execute: async (sql, values) => {
+            if (sql.startsWith("INSERT INTO reviews")) reviews.push(values);
+            return [[{ id: "1" }]];
+        },
+        commit: async () => {},
+        rollback: async () => {},
+        release() {}
+    };
+    t.mock.method(mysql, "createPool", () => ({
+        getConnection: async () => connection, end: async () => {}
+    }));
+    t.after(closePool);
     const secret = randomBytes(32).toString("hex");
     // Allow slow CI machines to load ESLint while other test files run.
     const timeout = AbortSignal.timeout;
@@ -103,7 +124,7 @@ test("GitHub webhook and health endpoint", async (t) => {
     await t.test("unconfigured secret", async () => assert.equal(await post("{}"), 503));
     process.env.GITHUB_WEBHOOK_SECRET = secret;
 
-    const pr = { pull_request: { head: { sha } }, action: "opened", number: 42, repository: { full_name: "example/demo" } };
+    const pr = { pull_request: { head: { sha } }, action: "opened", number: 42, repository: { id: 123, full_name: "example/demo" } };
     const body = JSON.stringify(pr, null, 2);
     for (const [name, status, ...args] of [
         ["ping", 200, "{}"],
@@ -120,6 +141,7 @@ test("GitHub webhook and health endpoint", async (t) => {
         ["missing action", 400, JSON.stringify({ ...pr, action: undefined }), "pull_request"],
         ["invalid number", 400, JSON.stringify({ ...pr, number: 0 }), "pull_request"],
         ["missing repository", 400, JSON.stringify({ ...pr, repository: null }), "pull_request"],
+        ["unsafe repository ID", 400, JSON.stringify({ ...pr, repository: { ...pr.repository, id: 2 ** 53 } }), "pull_request"],
         ["over 1 MiB", 413, " ".repeat(1024 * 1024) + "{}"]
     ]) {
         await t.test(name, async () => assert.equal(await post(...args), status));
@@ -156,6 +178,10 @@ test("GitHub webhook and health endpoint", async (t) => {
         });
     }
 
+    assert.equal(reviews.length, 3);
+    assert.deepEqual(reviews[0].slice(1, 5), [sha, "c".repeat(40), "test-1", "completed"]);
+    assert.equal(reviews[0].at(-1), 0);
+
     await t.test("reports findings only for added JavaScript lines at new-file positions", async t => {
         requests.length = 0;
         t.after(() => { githubFiles = files; });
@@ -186,6 +212,8 @@ test("GitHub webhook and health endpoint", async (t) => {
         const dir = t.mock.method(console, "dir", () => {});
         const expected = [prUrl, filesUrl, sourceUrl("src/start.js"), sourceUrl("src/run.js"), prUrl];
         assert.equal(await post(body, "pull_request"), 502);
+        assert.equal(reviews.at(-1)[4], "partial");
+        assert.equal(reviews.at(-1).at(-1), 2);
         assert.deepEqual(requests, expected);
         assert.deepEqual(info.mock.calls.at(-1).arguments, ["PR review", {
             changed: 6, reviewable: 3, reviewed: 2, skipped: 3, failed: 1,
@@ -207,5 +235,35 @@ test("GitHub webhook and health endpoint", async (t) => {
         assert.equal(await post(body, "pull_request"), 502);
         assert.deepEqual(requests, [prUrl, filesUrl, sourceUrl("backend/sample.js"), prUrl]);
         assert.ok(!info.mock.calls.some(call => call.arguments[0] === "PR review"));
+        assert.equal(reviews.at(-1)[4], "failed");
+        assert.equal(reviews.at(-1).at(-1), 0);
+    });
+
+    await t.test("missing patches alone produce a failed review", async () => {
+        githubFiles = [{ filename: "missing.js", status: "modified" }];
+        assert.equal(await post(body, "pull_request"), 502);
+        assert.equal(reviews.at(-1)[4], "failed");
+        assert.equal(reviews.at(-1)[10], 1);
+    });
+
+    await t.test("signed base identifies a failed upstream attempt", async () => {
+        githubStatus = 500;
+        const payload = { ...pr, pull_request: { head: { sha }, base: { sha: blob } } };
+        assert.equal(await post(JSON.stringify(payload), "pull_request"), 502);
+        assert.deepEqual(reviews.at(-1).slice(1, 5), [sha, blob, "test-1", "failed"]);
+    });
+
+    await t.test("late commit rejection returns 503 without leaking driver details", async t => {
+        githubStatus = 200;
+        githubFiles = [];
+        const log = t.mock.method(console, "error", () => {});
+        t.mock.method(connection, "commit", async () => {
+            await new Promise(resolve => setTimeout(resolve, 20));
+            throw new Error("private SQL parameters");
+        });
+        assert.equal(await post(body, "pull_request"), 503);
+        assert.deepEqual(log.mock.calls[0].arguments, [
+            "Review persistence failed", { delivery: "test-1", number: 42 }
+        ]);
     });
 });
