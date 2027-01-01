@@ -34,8 +34,9 @@ export function databaseConfig(env = process.env) {
 
 let pool;
 
-export function getPool() {
-    pool ??= mysql.createPool(databaseConfig());
+export function getPool(config) {
+    if (pool && config) throw new Error("Database pool already initialized");
+    pool ??= mysql.createPool(config ?? databaseConfig());
     return pool;
 }
 

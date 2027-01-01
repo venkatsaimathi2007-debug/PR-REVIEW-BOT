@@ -17,7 +17,17 @@ async function request(repository, endpoint, deadline, limit = 4 * 1024 * 1024) 
     });
     if (!response.ok) {
         await response.body?.cancel();
-        throw new Error(`GitHub API error: ${response.status}`);
+        const error = new Error(`GitHub API error: ${response.status}`);
+        error.status = response.status;
+        const retry = response.headers.get("retry-after");
+        const exhausted = response.headers.get("x-ratelimit-remaining") === "0";
+        error.rateLimited = response.status === 429 || (response.status === 403 && (exhausted || retry !== null));
+        if (retry && /^\d+$/.test(retry)) error.retryAfter = Math.min(2147483646, Number(retry));
+        else if (retry) error.retryAt = Math.ceil(Date.parse(retry) / 1000);
+        if (exhausted) {
+            error.retryAt = Math.max(error.retryAt || 0, Number(response.headers.get("x-ratelimit-reset")) || 0);
+        }
+        throw error;
     }
 
     const chunks = [];

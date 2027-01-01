@@ -2,6 +2,7 @@ import { Worker } from "node:worker_threads";
 import { once } from "node:events";
 import { getPullRequest, getPullRequestFiles, getFileSource, isSha } from "../services/github.service.js";
 import { filterJavaScriptFiles } from "../utils/file.utils.js";
+import { classifyFailure } from "../services/review.retry.js";
 
 function verifyRevision(pr, sha, base, count) {
     if (pr.head?.sha !== sha || !isSha(base) || pr.base?.sha !== base ||
@@ -12,24 +13,24 @@ function verifyRevision(pr, sha, base, count) {
 
 let activeReviews = 0;
 
-export async function reviewPullRequest(repository, number, sha) {
+export async function reviewPullRequest(repository, number, sha, expectedBase) {
     if (!isSha(sha)) throw new Error("Invalid PR head");
     if (activeReviews >= 2) throw new Error("Review capacity reached");
     activeReviews++;
     try {
-        return await processRevision(repository, number, sha);
+        return await processRevision(repository, number, sha, expectedBase);
     } finally {
         activeReviews--;
     }
 }
 
-async function processRevision(repository, number, sha) {
+async function processRevision(repository, number, sha, expectedBase) {
     const signal = AbortSignal.timeout(8000);
     const pr = await getPullRequest(repository, number, signal);
-    const base = pr.base?.sha;
+    const base = expectedBase ?? pr.base?.sha;
     verifyRevision(pr, sha, base, pr.changed_files);
     try {
-        return await analyzeRevision(repository, number, sha, base, pr, signal);
+        return await analyzeRevision(repository, number, sha, base, pr, signal, expectedBase !== undefined);
     } catch (cause) {
         // Keep only the initially verified revision when analysis cannot be trusted.
         const error = new Error("Stale or incomplete PR", { cause });
@@ -38,7 +39,7 @@ async function processRevision(repository, number, sha) {
     }
 }
 
-async function analyzeRevision(repository, number, sha, base, pr, signal) {
+async function analyzeRevision(repository, number, sha, base, pr, signal, queued) {
     const files = await getPullRequestFiles(...repository.split("/"), number, signal);
     if (new Set(files.map(file => file.filename)).size !== files.length) throw new Error("Duplicate files");
     verifyRevision(pr, sha, base, files.length);
@@ -51,6 +52,7 @@ async function analyzeRevision(repository, number, sha, base, pr, signal) {
     let reviewed = 0;
     let attempted = 0;
     let worker;
+    let sourceError;
     try {
         for (const file of candidates) {
             if (file.additions === 0 && !/^\+/m.test(file.patch)) continue;
@@ -62,8 +64,12 @@ async function analyzeRevision(repository, number, sha, base, pr, signal) {
             try {
                 // Resolve fork commits through the base repository only.
                 source = await getFileSource(repository, file.filename, sha, file.sha, signal);
-            } catch {
+            } catch (error) {
                 signal.throwIfAborted();
+                if (queued && classifyFailure(error).retry) {
+                    sourceError = error;
+                    if (error.rateLimited) throw error;
+                }
                 failures.source++;
                 continue;
             }
@@ -90,5 +96,5 @@ async function analyzeRevision(repository, number, sha, base, pr, signal) {
         changed: files.length, reviewable: candidates.length, reviewed,
         skipped: files.length - reviewed - failed, failed, failures, findings: findings.length
     };
-    return { baseSha: base, summary, findings };
+    return { baseSha: base, summary, findings, ...(sourceError && { sourceError }) };
 }

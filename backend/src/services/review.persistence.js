@@ -1,6 +1,6 @@
 import { getPool } from "../database/pool.js";
 
-async function writeReview(execute, review) {
+export async function writeReview(execute, review, jobId = null) {
     const { repositoryId, fullName, number, headSha, baseSha, delivery, status, findings } = review;
     const summary = review.summary ?? {};
     const failures = summary.failures ?? {};
@@ -26,13 +26,13 @@ async function writeReview(execute, review) {
         `INSERT INTO reviews (pull_request_id, head_sha, base_sha, delivery_id, status,
             files_changed, files_reviewable, files_reviewed, files_skipped, files_failed,
             failures_missing, failures_source, failures_analysis, failures_mapping,
-            failures_limit, finding_count)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            failures_limit, finding_count${jobId === null ? "" : ", review_job_id"})
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${jobId === null ? "" : ", ?"})`,
         [prId, headSha, baseSha, delivery, status,
             summary.changed ?? 0, summary.reviewable ?? 0, summary.reviewed ?? 0,
             summary.skipped ?? 0, summary.failed ?? 0, failures.missing ?? 0,
             failures.source ?? 0, failures.analysis ?? 0, failures.mapping ?? 0,
-            failures.limit ?? 0, findings.length]
+            failures.limit ?? 0, findings.length, ...(jobId === null ? [] : [jobId])]
     );
 
     for (let i = 0; i < findings.length; i += 100) {

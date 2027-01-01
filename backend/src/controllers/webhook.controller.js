@@ -1,11 +1,10 @@
-import { reviewPullRequest } from "../review/pull-request.review.js";
-import { isSha } from "../services/github.service.js";
-import { persistReview } from "../services/review.persistence.js";
+import { DeliveryConflictError, enqueueReviewJob } from "../services/review.jobs.js";
 
-function validRepositoryId(id) {
-    if (typeof id === "number") return Number.isSafeInteger(id) && id > 0;
-    return typeof id === "string" && /^[1-9]\d{0,19}$/.test(id) &&
-        BigInt(id) <= 18446744073709551615n;
+// An HTTP client can disconnect while its transaction is still committing.
+const pending = new Set();
+
+export async function drainEnqueues() {
+    await Promise.allSettled(pending);
 }
 
 export const handleGithubWebhook = async (req, res) => {
@@ -61,34 +60,21 @@ export const handleGithubWebhook = async (req, res) => {
         return res.sendStatus(204);
     }
 
-    const sha = req.body.pull_request?.head?.sha;
-    if (!isSha(sha) || !validRepositoryId(repository.id) || number > 4294967295) {
-        return res.sendStatus(400);
-    }
-
-    let result;
-    let status;
+    const job = enqueueReviewJob({
+        delivery, repositoryId: repository.id, fullName, number,
+        headSha: req.body.pull_request?.head?.sha,
+        baseSha: req.body.pull_request?.base?.sha
+    });
+    pending.add(job);
     try {
-        result = await reviewPullRequest(fullName, number, sha);
-        status = "completed";
-        if (result.summary.failed) status = result.summary.reviewed ? "partial" : "failed";
+        await job;
     } catch (error) {
-        console.error("PR review aborted", { delivery, number });
-        const baseSha = error.revision?.baseSha ?? req.body.pull_request?.base?.sha;
-        if (!isSha(baseSha)) return res.sendStatus(502);
-        result = { baseSha, findings: [], summary: { changed: error.revision?.changed ?? 0 } };
-        status = "failed";
-    }
-
-    try {
-        await persistReview({
-            repositoryId: String(repository.id), fullName, number, headSha: sha,
-            delivery, status, ...result
-        });
-    } catch {
-        console.error("Review persistence failed", { delivery, number });
+        if (error instanceof TypeError) return res.sendStatus(400);
+        if (error instanceof DeliveryConflictError) return res.sendStatus(409);
+        console.error("Review enqueue failed", { delivery, number });
         return res.sendStatus(503);
+    } finally {
+        pending.delete(job);
     }
-    if (result.summary.failures) console.info("PR review", result.summary);
-    return res.sendStatus(status === "completed" ? 200 : 502);
+    return res.sendStatus(202);
 };

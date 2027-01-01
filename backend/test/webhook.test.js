@@ -5,108 +5,50 @@ import { once } from "node:events";
 import app from "../src/app.js";
 import mysql from "mysql2/promise";
 import { closePool } from "../src/database/pool.js";
+import { drainEnqueues } from "../src/controllers/webhook.controller.js";
+import { setImmediate as flush } from "node:timers/promises";
 
-const filesUrl = "https://api.github.com/repos/example/demo/pulls/42/files?per_page=100&page=1";
 const sha = "a".repeat(40);
-const blob = "b".repeat(40);
-const prUrl = filesUrl.split("/files?")[0];
-const sourceUrl = path => "https://api.github.com/repos/example/demo/contents/" + path + "?ref=" + sha;
-const files = [{
-    sha: blob,
-    filename: "backend/sample.js",
-    status: "added",
-    additions: 14,
-    deletions: 0,
-    changes: 14,
-    patch: `@@ -0,0 +1,14 @@
-+export function sum(numbers) {
-+    let total = 0;
-+    for (const number of numbers) {
-+        total += number;
-+    }
-+    return total;
-+}
-+
-+export function average(numbers) {
-+    if (numbers.length === 0) {
-+        return 0;
-+    }
-+    return sum(numbers) / numbers.length;
-+}`
-}];
+const baseSha = "c".repeat(40);
 
 test("GitHub webhook and health endpoint", async (t) => {
     Object.assign(process.env, {
         DB_HOST: "mock", DB_PORT: "3306", DB_USER: "test", DB_PASSWORD: "test",
         DB_NAME: "test", DB_CONNECTION_LIMIT: "2"
     });
-    const reviews = [];
+    const jobs = new Map();
     const connection = {
         beginTransaction: async () => {},
         execute: async (sql, values) => {
-            if (sql.startsWith("INSERT INTO reviews")) reviews.push(values);
-            return [[{ id: "1" }]];
+            const [delivery, repositoryId, fullName, number, headSha, baseSha] = values;
+            if (sql.startsWith("INSERT INTO review_jobs")) {
+                if (jobs.has(delivery)) throw Object.assign(new Error(), { code: "ER_DUP_ENTRY" });
+                jobs.set(delivery, { delivery, repositoryId, fullName, number, headSha, baseSha });
+                return [{}];
+            }
+            assert.match(sql, /FROM review_jobs WHERE delivery_id = \?/);
+            return [[{ id: "1", status: "pending", ...jobs.get(delivery) }]];
         },
         commit: async () => {},
         rollback: async () => {},
         release() {}
     };
-    t.mock.method(mysql, "createPool", () => ({
-        getConnection: async () => connection, end: async () => {}
-    }));
+    const acquire = t.mock.fn(async () => connection);
+    t.mock.method(mysql, "createPool", () => ({ getConnection: acquire, end: async () => {} }));
     t.after(closePool);
     const secret = randomBytes(32).toString("hex");
-    // Allow slow CI machines to load ESLint while other test files run.
-    const timeout = AbortSignal.timeout;
-    t.mock.method(AbortSignal, "timeout", ms => timeout(ms === 8000 ? 60000 : ms));
     const server = app.listen(0, "127.0.0.1");
-    const { GITHUB_WEBHOOK_SECRET, GITHUB_TOKEN } = process.env;
+    const previous = process.env.GITHUB_WEBHOOK_SECRET;
     t.after(() => {
-        if (GITHUB_WEBHOOK_SECRET === undefined) delete process.env.GITHUB_WEBHOOK_SECRET;
-        else process.env.GITHUB_WEBHOOK_SECRET = GITHUB_WEBHOOK_SECRET;
-        if (GITHUB_TOKEN !== undefined) process.env.GITHUB_TOKEN = GITHUB_TOKEN;
+        if (previous === undefined) delete process.env.GITHUB_WEBHOOK_SECRET;
+        else process.env.GITHUB_WEBHOOK_SECRET = previous;
         server.close();
     });
-    delete process.env.GITHUB_TOKEN;
     await once(server, "listening");
     const base = "http://127.0.0.1:" + server.address().port;
     const realFetch = globalThis.fetch;
-    const requests = [];
-    let githubStatus = 200;
-    let githubFiles = files;
-    const sources = {
-        "backend/sample.js": files[0].patch.split("\n").slice(1).map(line => line.slice(1)).join("\n"),
-        "src/start.js": "console.log(1);",
-        "src/run.js": "\n".repeat(10) + "function run() {\n    console.log(2);\n    run();\n    debugger;\n}"
-    };
-    let stale = false;
-    t.mock.method(globalThis, "fetch", async (input, options) => {
-        const url = new URL(input instanceof Request ? input.url : input);
-        if (url.origin === base) {
-            return realFetch(input, { ...options, redirect: "error" });
-        }
-
-        requests.push(url.href);
-
-        if (githubStatus === "offline") throw new TypeError("fetch failed");
-        if (githubStatus !== 200) {
-            const message = githubStatus === 404 ? "Not Found" : "Internal Server Error";
-            return Response.json({ message }, { status: githubStatus });
-        }
-        if (url.href === prUrl) {
-            return Response.json({
-                head: { sha: stale && requests.length > 1 ? blob : sha },
-                base: { sha: "c".repeat(40) }, changed_files: githubFiles.length
-            });
-        }
-        if (url.href === filesUrl) return Response.json(githubFiles);
-        for (const [path, source] of Object.entries(sources)) {
-            if (url.href === sourceUrl(path)) return Response.json({
-                type: "file", sha: blob, encoding: "base64", size: Buffer.byteLength(source),
-                content: Buffer.from(source).toString("base64")
-            });
-        }
-        throw new Error("Unexpected external request");
+    const external = t.mock.method(globalThis, "fetch", async () => {
+        throw new Error("Unexpected upstream request");
     });
     const sign = body => "sha256=" + createHmac("sha256", secret).update(body).digest("hex");
 
@@ -115,7 +57,7 @@ test("GitHub webhook and health endpoint", async (t) => {
         if (event) headers["X-GitHub-Event"] = event;
         if (delivery) headers["X-GitHub-Delivery"] = delivery;
         if (signature) headers["X-Hub-Signature-256"] = signature;
-        const response = await fetch(base + "/webhooks/github", { method: "POST", headers, body });
+        const response = await realFetch(base + "/webhooks/github", { method: "POST", headers, body });
         await response.text();
         return response.status;
     }
@@ -124,7 +66,7 @@ test("GitHub webhook and health endpoint", async (t) => {
     await t.test("unconfigured secret", async () => assert.equal(await post("{}"), 503));
     process.env.GITHUB_WEBHOOK_SECRET = secret;
 
-    const pr = { pull_request: { head: { sha } }, action: "opened", number: 42, repository: { id: 123, full_name: "example/demo" } };
+    const pr = { pull_request: { head: { sha }, base: { sha: baseSha } }, action: "opened", number: 42, repository: { id: 123, full_name: "example/demo" } };
     const body = JSON.stringify(pr, null, 2);
     for (const [name, status, ...args] of [
         ["ping", 200, "{}"],
@@ -138,6 +80,11 @@ test("GitHub webhook and health endpoint", async (t) => {
         ["missing event", 400, "{}", null],
         ["missing delivery", 400, "{}", "ping", undefined, null],
         ["missing head SHA", 400, JSON.stringify({ ...pr, pull_request: {} }), "pull_request"],
+        ["missing base SHA", 400, JSON.stringify({ ...pr, pull_request: { head: { sha } } }), "pull_request"],
+        ["invalid base SHA", 400, JSON.stringify({ ...pr, pull_request: { head: { sha }, base: { sha: "bad" } } }), "pull_request"],
+        ["invalid delivery", 400, body, "pull_request", undefined, "bad/id"],
+        ["closed", 204, JSON.stringify({ ...pr, action: "closed" }), "pull_request"],
+        ["edited", 204, JSON.stringify({ ...pr, action: "edited" }), "pull_request"],
         ["missing action", 400, JSON.stringify({ ...pr, action: undefined }), "pull_request"],
         ["invalid number", 400, JSON.stringify({ ...pr, number: 0 }), "pull_request"],
         ["missing repository", 400, JSON.stringify({ ...pr, repository: null }), "pull_request"],
@@ -148,114 +95,64 @@ test("GitHub webhook and health endpoint", async (t) => {
     }
 
     await t.test("health", async () => {
-        const response = await fetch(base + "/health");
+        const response = await realFetch(base + "/health");
         assert.equal(response.status, 200);
         assert.deepEqual(await response.json(), {
             status: "success",
             message: "PR Review Bot is running"
         });
     });
-    assert.deepEqual(requests, []);
+    assert.equal(acquire.mock.callCount(), 0);
 
-    for (const [name, action, upstream, expected] of [
-        ["formatted pull request (opened)", "opened", 200, 200],
-        ["reopened", "reopened", 200, 200],
-        ["synchronize", "synchronize", 200, 200],
-        ["closed skips GitHub", "closed", null, 204],
-        ["edited skips GitHub", "edited", null, 204],
-        ["GitHub 404", "opened", 404, 502],
-        ["GitHub 500", "opened", 500, 502],
-        ["network failure", "opened", "offline", 502]
-    ]) {
-        await t.test(name, async () => {
-            requests.length = 0;
-            githubStatus = upstream;
+    for (const action of ["opened", "reopened", "synchronize"]) {
+        await t.test(action + " commits validated metadata", async () => {
             const payload = JSON.stringify({ ...pr, action }, null, 2);
-            const status = await post(payload, "pull_request");
-            assert.deepEqual(requests, upstream === null ? [] :
-                upstream === 200 ? [prUrl, filesUrl, sourceUrl("backend/sample.js"), prUrl] : [prUrl]);
-            assert.equal(status, expected);
+            assert.equal(await post(payload, "pull_request", undefined, action), 202);
+            assert.deepEqual(jobs.get(action), {
+                delivery: action, repositoryId: "123", fullName: "example/demo", number: 42, headSha: sha, baseSha
+            });
         });
     }
 
-    assert.equal(reviews.length, 3);
-    assert.deepEqual(reviews[0].slice(1, 5), [sha, "c".repeat(40), "test-1", "completed"]);
-    assert.equal(reviews[0].at(-1), 0);
+    await t.test("matching redelivery returns 202 without another job", async () => {
+        assert.equal(await post(body, "pull_request", undefined, "opened"), 202);
+        assert.equal(jobs.size, 3);
+    });
 
-    await t.test("reports findings only for added JavaScript lines at new-file positions", async t => {
-        requests.length = 0;
-        t.after(() => { githubFiles = files; });
-        githubStatus = 200;
-        const added = {
-            sha: blob, filename: "src/start.js", status: "added", additions: 1, deletions: 0,
-            patch: "@@ -0,0 +1 @@\n+console.log(1);"
-        };
-        githubFiles = [
-            { ...added, filename: "src/start.ts" },
-            added,
-            { filename: "missing.js", status: "modified" },
-            { filename: "old.js", status: "removed", patch: "@@ -1 +0,0 @@\n-debugger;" },
-            { filename: "cleanup.js", additions: 0, status: "modified", patch: "@@ -5 +4,0 @@\n-console.log('cleanup');" },
-            {
-                sha: blob, filename: "src/run.js", status: "modified", additions: 2, deletions: 1,
-                patch: [
-                    "@@ -12,3 +12,4 @@",
-                    "     console.log(2);",
-                    "-    debugger;",
-                    "+    run();",
-                    "+    debugger;",
-                    " }"
-                ].join("\n")
+    await t.test("conflicting delivery returns 409", async () => {
+        const changed = JSON.stringify({ ...pr, number: 43 });
+        assert.equal(await post(changed, "pull_request", undefined, "opened"), 409);
+        assert.equal(jobs.get("opened").number, 42);
+    });
+
+    await t.test("disconnect during commit still blocks enqueue drain", async t => {
+        const started = Promise.withResolvers();
+        const commit = Promise.withResolvers();
+        t.mock.method(connection, "commit", () => {
+            started.resolve();
+            return commit.promise;
+        });
+        const controller = new AbortController();
+        const request = realFetch(base + "/webhooks/github", {
+            method: "POST", body, signal: controller.signal,
+            headers: {
+                "Content-Type": "application/json", "X-GitHub-Event": "pull_request",
+                "X-GitHub-Delivery": "disconnect", "X-Hub-Signature-256": sign(body)
             }
-        ];
-        const info = t.mock.method(console, "info", () => {});
-        const dir = t.mock.method(console, "dir", () => {});
-        const expected = [prUrl, filesUrl, sourceUrl("src/start.js"), sourceUrl("src/run.js"), prUrl];
-        assert.equal(await post(body, "pull_request"), 502);
-        assert.equal(reviews.at(-1)[4], "partial");
-        assert.equal(reviews.at(-1).at(-1), 2);
-        assert.deepEqual(requests, expected);
-        assert.deepEqual(info.mock.calls.at(-1).arguments, ["PR review", {
-            changed: 6, reviewable: 3, reviewed: 2, skipped: 3, failed: 1,
-            failures: { missing: 1, source: 0, analysis: 0, mapping: 0, limit: 0 }, findings: 2
-        }]);
-        requests.length = 0;
-        githubFiles = githubFiles.filter(file => file.filename !== "missing.js");
-        assert.equal(await post(body, "pull_request"), 200);
-        assert.deepEqual(requests, expected);
-        assert.equal(info.mock.calls.at(-1).arguments[1].findings, 2);
-        assert.equal(dir.mock.calls.length, 0);
-    });
-
-    await t.test("head changes discard results before logging", async t => {
-        requests.length = 0;
-        stale = true;
-        t.after(() => { stale = false; });
-        const info = t.mock.method(console, "info", () => {});
-        assert.equal(await post(body, "pull_request"), 502);
-        assert.deepEqual(requests, [prUrl, filesUrl, sourceUrl("backend/sample.js"), prUrl]);
-        assert.ok(!info.mock.calls.some(call => call.arguments[0] === "PR review"));
-        assert.equal(reviews.at(-1)[4], "failed");
-        assert.equal(reviews.at(-1).at(-1), 0);
-    });
-
-    await t.test("missing patches alone produce a failed review", async () => {
-        githubFiles = [{ filename: "missing.js", status: "modified" }];
-        assert.equal(await post(body, "pull_request"), 502);
-        assert.equal(reviews.at(-1)[4], "failed");
-        assert.equal(reviews.at(-1)[10], 1);
-    });
-
-    await t.test("signed base identifies a failed upstream attempt", async () => {
-        githubStatus = 500;
-        const payload = { ...pr, pull_request: { head: { sha }, base: { sha: blob } } };
-        assert.equal(await post(JSON.stringify(payload), "pull_request"), 502);
-        assert.deepEqual(reviews.at(-1).slice(1, 5), [sha, blob, "test-1", "failed"]);
+        });
+        await started.promise;
+        controller.abort();
+        await assert.rejects(request, { name: "AbortError" });
+        let drained = false;
+        const done = drainEnqueues().then(() => { drained = true; });
+        await flush();
+        assert.equal(drained, false);
+        commit.resolve();
+        await done;
+        assert.equal(drained, true);
     });
 
     await t.test("late commit rejection returns 503 without leaking driver details", async t => {
-        githubStatus = 200;
-        githubFiles = [];
         const log = t.mock.method(console, "error", () => {});
         t.mock.method(connection, "commit", async () => {
             await new Promise(resolve => setTimeout(resolve, 20));
@@ -263,7 +160,8 @@ test("GitHub webhook and health endpoint", async (t) => {
         });
         assert.equal(await post(body, "pull_request"), 503);
         assert.deepEqual(log.mock.calls[0].arguments, [
-            "Review persistence failed", { delivery: "test-1", number: 42 }
+            "Review enqueue failed", { delivery: "test-1", number: 42 }
         ]);
     });
+    assert.equal(external.mock.callCount(), 0);
 });
